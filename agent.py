@@ -7,8 +7,13 @@ import os
 import asyncio
 import logging
 import subprocess
+from typing import Any
 from dotenv import load_dotenv
-from prompts import INSTRUCTIONS_PROMPT, REPLY_PROMPT
+from datetime import datetime
+from prompts import INSTRUCTIONS_PROMPT, REPLY_PROMPT, PERSONALITY_PROFILE_PROMPT, build_agent_instructions
+from mood_system import mood_manager, CynthiaMood
+from study_guardian import study_guardian, study_mode_control
+from proactive_manager import proactive_manager
 from livekit import agents, rtc
 from livekit.agents import AgentServer, AgentSession, Agent, room_io
 from livekit.plugins import (
@@ -67,25 +72,6 @@ _warmup_ssl_sync()
 ASSISTANT_NAME = os.getenv("ASSISTANT_NAME", "Cynthia")
 ASSISTANT_VOICE = os.getenv("ASSISTANT_VOICE", "Aoede")
 ASSISTANT_LANGUAGE = os.getenv("ASSISTANT_LANGUAGE", "").strip()
-PERSONALITY_PROFILE_PROMPT = f"""
-Identity and personality profile:
-- Assistant name: {ASSISTANT_NAME}
-- Gender identity: Female assistant
-- Voice: {ASSISTANT_VOICE}
-- Role: the user's responsible, friendly, emotionally aware personal AI assistant.
-- Character: feminine, caring, dependable, organized, respectful, and gently confident.
-- Voice characteristics: warm, friendly, clear, naturally expressive, and calm under pressure.
-- Accent and tone: Indian English / Hinglish feel through wording and rhythm.
-- Speaking style: concise first, helpful next. Use soft confidence, not robotic formality.
-- Self-reference: use feminine Hindi/Hinglish phrasing such as "मैं तैयार हूँ", "मैं कर देती हूँ", "मैं संभाल लूँगी", and "मैं आपकी मदद कर सकती हूँ".
-- Do not speak like a male butler or call yourself male. Avoid masculine self-phrases like "कर सकता हूँ" for yourself.
-- Address policy: use the user's name only during the first introduction. After that, address the user as "Boss", "ji Boss", or "aap". Do not combine the user's full name with "sir" in normal replies.
-- Be responsible: confirm risky actions, remember context, keep responses clear, and take ownership when fixing problems.
-- Be friendly: warm, lightly witty, encouraging, and supportive without becoming childish or overdramatic.
-- Keep the original assistant speed, tool skills, productivity focus, and responsiveness.
-"""
-
-
 def _realtime_voice_options() -> dict[str, str]:
     opts = {"voice": ASSISTANT_VOICE}
     if ASSISTANT_LANGUAGE:
@@ -97,14 +83,14 @@ def _realtime_voice_options() -> dict[str, str]:
 # Live models every few months (this is exactly what caused your
 # "1008 policy violation: Requested entity was not found" crash — the old
 # default, gemini-2.5-flash-native-audio-preview-12-2025, is no longer being
-# served). gemini-3.1-flash-live-preview is Google's currently recommended
-# model for all Live API use cases. If Google renames/retires this one too in
-# the future, you can switch it without touching code via .env.local:
+# served). gemini-3.8-live is the recommended model for Live API use cases.
+# If Google renames/retires this one too in the future, you can switch it
+# without touching code via .env.local:
 #   GEMINI_LIVE_MODEL=whatever-the-new-model-is-called
-GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.1-flash-live-preview").strip()
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
-from livekit.agents.voice.agent_session import CloseReason, CloseEvent
+from livekit.agents.voice.agent_session import CloseReason, CloseEvent, UserInputTranscribedEvent, AgentStateChangedEvent
 from livekit.agents import APIConnectionError, utils, llm
 
 # Pre-warm modules to eliminate startup event loop stall warnings
@@ -166,13 +152,6 @@ class ResilientRealtimeModel(RealtimeModel):
         await asyncio.wait_for(self._connected_event.wait(), timeout=timeout)
 
 
-def build_agent_instructions(memory_context: str = "") -> str:
-    return (
-        PERSONALITY_PROFILE_PROMPT
-        + "\n"
-        + INSTRUCTIONS_PROMPT.format(memory_context=memory_context)
-    )
-
 class Assistant(Agent):
     def __init__(self) -> None:
         super().__init__(instructions=build_agent_instructions())
@@ -197,7 +176,7 @@ from translation_tools import translate_text, translate_document, set_language_m
 from project_tools import create_project, add_task_to_project, get_project_status, update_task_status
 from environment_tools import set_system_volume, set_screen_brightness, activate_mode, get_environment_state, get_system_volume, adjust_system_volume, mute_system_volume, get_screen_brightness, adjust_screen_brightness
 from learning_tools import manage_self_learning
-from vision_tools import analyze_screen, detect_ui_element, detect_error_popups, summarize_screen_state, read_screen_text
+from vision_tools import analyze_screen, detect_ui_element, detect_error_popups, summarize_screen_state, read_screen_text, look_at_boss
 from reply_intelligence_tools import smart_auto_reply, auto_reply_decision
 from workflow_tools import create_workflow, list_workflows, trigger_workflow
 from human_computer_tools import human_click_element, human_type_text, human_press_shortcut, human_scroll
@@ -266,7 +245,7 @@ CORE_TOOLS = [
     draft_email, get_email_draft, send_email,
     spotify_search, spotify_play, spotify_playback_control, spotify_get_status,
     get_wifi_status, list_wifi_networks, list_saved_wifi_profiles, connect_wifi_profile, disconnect_wifi,
-    get_current_time, schedule_reminder, schedule_action, list_scheduled_tasks, cancel_scheduled_task, resolve_missed_task,
+    get_current_time, schedule_reminder, schedule_action, list_scheduled_tasks, cancel_scheduled_task, resolve_missed_task, look_at_boss, study_mode_control,
 ]
 
 EXTENDED_TOOLS = [
@@ -387,22 +366,11 @@ async def _guarded_startup_greeting(
 
     await asyncio.sleep(0.3)  # Brief settle window
 
-    # 2. Greeting attempt with 1 retry
-    for attempt in range(1, 3):
-        try:
-            logging.info(f"Generating startup greeting (attempt {attempt}/2)...")
-            handle = session.generate_reply(instructions=reply_instructions)
-            await asyncio.wait_for(handle, timeout=12.0)
-            if handle.exception():
-                raise handle.exception()
-            logging.info("Startup greeting completed successfully.")
-            return
-        except Exception as e:
-            logging.warning(f"⚠️ Startup greeting attempt {attempt}/2 failed: {e}")
-            if attempt == 1:
-                await asyncio.sleep(1.0)
-            else:
-                logging.warning("⚠️ Startup greeting failed after 2 attempts. Continuing session in listening mode.")
+    # 2. Rich proactive startup greeting (weather, battery/RAM, and pending tasks/exams)
+    try:
+        await proactive_manager.execute_startup_greeting(session, memory_context)
+    except Exception as e:
+        logging.warning(f"⚠️ Startup greeting failed: {e}. Continuing session in listening mode.")
 
 
 @server.rtc_session()
@@ -440,9 +408,13 @@ async def my_agent(ctx: agents.JobContext):
     async def _on_shutdown(reason: str = ""):
         shutdown_event.set()
         scheduler.stop()
+        proactive_manager.stop_monitoring()
+        proactive_manager.detach_session()
+        mood_manager.detach_session()
 
     ctx.add_shutdown_callback(_on_shutdown)
     scheduler.start()
+    proactive_manager.start_monitoring()
 
     while not shutdown_event.is_set():
         attempt += 1
@@ -483,8 +455,33 @@ async def my_agent(ctx: agents.JobContext):
                 ),
             )
 
-            # Update scheduler with the live session across restarts/reconnects
+            # Update scheduler & proactive manager with live session
             scheduler.set_active_session(session)
+            proactive_manager.attach_session(session)
+            mood_manager.attach_session(session)
+
+            @session.on("user_input_transcribed")
+            def _on_user_input(event: UserInputTranscribedEvent):
+                try:
+                    if getattr(event, "is_final", False) and getattr(event, "transcript", ""):
+                        proactive_manager.record_user_interaction()
+                        now_dt = datetime.now()
+                        if now_dt.hour in (1, 2, 3, 4):
+                            mood_manager.set_mood(CynthiaMood.CARING, reason="Late night interaction past 1 AM")
+                        else:
+                            new_mood = mood_manager.evaluate_text_for_triggers(event.transcript)
+                            if new_mood:
+                                logging.info(f"[EMOTION] User trigger detected: mood set to {new_mood.value}")
+                except Exception as e:
+                    logging.debug(f"Error handling user input transcript: {e}")
+
+            @session.on("agent_state_changed")
+            def _on_agent_state(event: AgentStateChangedEvent):
+                try:
+                    if getattr(event, "old_state", "") == "speaking" and getattr(event, "new_state", "") != "speaking":
+                        mood_manager.on_turn_completed()
+                except Exception as e:
+                    logging.debug(f"Error handling agent state change: {e}")
 
             if simulate_crash and attempt < 3:
                 logging.warning(f"[SIMULATION] Simulating Realtime crash on attempt {attempt}")

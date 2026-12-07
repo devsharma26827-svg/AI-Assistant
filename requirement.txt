@@ -37,6 +37,7 @@ sounddevice
 
 # Vision (screen capture / analysis)
 pillow
+opencv-python
 
 # Fuzzy matching
 fuzzywuzzy

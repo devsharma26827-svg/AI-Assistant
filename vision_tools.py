@@ -224,3 +224,80 @@ async def read_screen_text(region: str = "full") -> str:
         "Do not hallucinate or summarize — return the raw extracted text."
     )
     return await _get_gemini_vision_response(prompt)
+
+
+
+def _capture_webcam_bytes(camera_index: int = 0) -> bytes | None:
+    """
+    Captures a single webcam frame in memory using OpenCV and returns downscaled JPEG bytes.
+    Does NOT save images to disk permanently, ensuring privacy.
+    """
+    try:
+        import cv2
+        import sys
+        backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+        cap = cv2.VideoCapture(camera_index, backend)
+        if not cap or not cap.isOpened():
+            cap = cv2.VideoCapture(camera_index)
+        if not cap or not cap.isOpened():
+            logger.warning(f"Could not open webcam index {camera_index}")
+            return None
+
+        # Warm up sensor by reading up to 3 frames
+        ret, frame = False, None
+        for _ in range(3):
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+
+        if not ret or frame is None:
+            return None
+
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        img = Image.fromarray(rgb_frame)
+        img = _downscale(img)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=85)
+        return buf.getvalue()
+    except Exception as e:
+        logger.warning(f"Webcam capture error: {e}")
+        return None
+    finally:
+        if 'cap' in locals() and cap is not None:
+            try:
+                cap.release()
+            except Exception:
+                pass
+
+
+@function_tool
+async def look_at_boss(query: str = "Dev ka visible expression, tiredness, and clothing describe karo in 1-2 short sentences.") -> str:
+    """
+    Captures a single webcam frame of Dev to observe his visible expression, mood, tiredness, or clothing.
+    Use this when:
+    - User asks 'Mujhe dekho', 'Main kaisa dikh raha hoon?', 'Meri dress/jacket kaisi hai?'
+    - Dev sounds tired or sad and you want to check if he looks exhausted or needs a break.
+    - Observing Boss's physical state or current surroundings via camera.
+    
+    Camera context is analyzed in memory and immediately discarded. No permanent images are stored.
+    """
+    loop = asyncio.get_running_loop()
+    image_bytes = await loop.run_in_executor(None, _capture_webcam_bytes)
+    if not image_bytes:
+        return "❌ Boss, webcam connect nahi ho paya ya camera busy hai. Kripya check karein camera access enable hai ya nahi."
+
+    full_prompt = (
+        f"You are looking at Dev through his laptop webcam.\n"
+        f"Goal: {query}\n"
+        "Observe naturally: facial expression, whether he appears tired/sleepy, clothing/outfit, or room lighting.\n"
+        "Keep the observation concise, warm, and natural in 1-2 short Hinglish sentences."
+    )
+    try:
+        response_text = await asyncio.wait_for(
+            loop.run_in_executor(None, _analyze_image, image_bytes, full_prompt),
+            timeout=15.0
+        )
+        return response_text
+    except Exception as e:
+        return f"❌ Webcam vision analysis failed: {e}"

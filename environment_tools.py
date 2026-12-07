@@ -270,6 +270,22 @@ async def activate_mode(mode_name: str) -> str:
                     logger.warning(f"activate_mode: brightness change failed: {e}")
                 
     await asyncio.to_thread(apply_settings)
+
+    if mode_name in ("study", "study mode", "padhai"):
+        try:
+            from study_guardian import study_guardian
+            study_guardian.activate(subject="Studies")
+            actions_taken.append("Study Guardian Activated")
+        except Exception:
+            pass
+    elif mode_name in ("normal", "relax", "stop", "off"):
+        try:
+            from study_guardian import study_guardian
+            if study_guardian.is_active:
+                study_guardian.deactivate()
+                actions_taken.append("Study Guardian Deactivated")
+        except Exception:
+            pass
             
     return f"✅ Activated '{mode_name}' mode. Actions: {', '.join(actions_taken)}."
 

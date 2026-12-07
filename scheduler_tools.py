@@ -896,7 +896,7 @@ scheduler = TaskScheduler()
 # ==============================================================================
 
 @function_tool
-def get_current_time() -> str:
+async def get_current_time() -> str:
     """
     Returns the current local date, weekday, and time in both 12-hour and 24-hour formats.
     Always call this tool when the user asks what time it is, or what today's date is.
