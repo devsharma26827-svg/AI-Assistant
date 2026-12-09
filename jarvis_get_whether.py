@@ -4,12 +4,9 @@ import requests
 import logging
 from dotenv import load_dotenv
 from livekit.agents import function_tool  # ✅ Correct decorator
-from langchain.tools import tool
 
 load_dotenv()
 
-
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 async def get_current_city():

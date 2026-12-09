@@ -14,6 +14,7 @@ logger.setLevel(logging.INFO)
 # Load environment variables
 load_dotenv(".env")
 load_dotenv(".env.local", override=True)
+gemini_key_manager.normalize_process_env()
 
 # Vision Model Configuration
 GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-3.5-flash-lite").strip()

@@ -1,8 +1,8 @@
 import logging
 import os
 import json
+from google import genai
 from livekit.agents import function_tool
-import google.generativeai as genai
 from gemini_key_manager import gemini_key_manager
 
 # Configure logging
@@ -53,14 +53,18 @@ async def smart_auto_reply(sender_name: str, message_text: str, context: dict) -
                 """
                 
                 def _api_call(active_key, model_name):
-                    genai.configure(api_key=active_key)
-                    model = genai.GenerativeModel(model_name)
-                    response = model.generate_content(prompt)
-                    
+                    client = genai.Client(api_key=active_key)
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                    )
+
                     # Clean response logic
-                    text = response.text.strip()
+                    text = (response.text or "").strip()
                     if text.startswith("```json"):
-                        text = text.replace("```json", "").replace("```", "")
+                        text = text.replace("```json", "").replace("```", "").strip()
+                    elif text.startswith("```"):
+                        text = text.replace("```", "").strip()
                     return text
                     
                 return gemini_key_manager.execute_with_retry(_api_call, max_retries_per_key=1)

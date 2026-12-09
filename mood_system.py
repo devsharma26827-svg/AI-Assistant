@@ -222,7 +222,8 @@ class MoodManager:
 
         try:
             from prompts import build_agent_instructions
-            instructions = build_agent_instructions(mood=self.get_mood_prompt_snippet(target_mood))
+            snippet = self.get_mood_prompt_snippet(target_mood)
+            instructions = await asyncio.to_thread(build_agent_instructions, mood=snippet)
 
             # 1. Update active AgentActivity if present
             activity = getattr(sess, "_activity", None)

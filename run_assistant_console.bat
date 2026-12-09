@@ -28,7 +28,21 @@ if not exist ".env.local" (
 
 echo Starting Cynthia female voice assistant...
 echo Speak into your microphone. Press Ctrl+T to switch between voice and text mode.
+set "PATH=%~dp0venv311\Scripts;%PATH%"
+set "LK_NO_SKILLS_PROMPT=1"
+where lk >nul 2>&1
+if %errorlevel%==0 (
+    if exist "requirements.txt" (
+        lk agent console agent.py
+        goto :after_run
+    )
+    if exist "pyproject.toml" (
+        lk agent console agent.py
+        goto :after_run
+    )
+)
 ".\venv311\Scripts\python.exe" agent.py console
+:after_run
 
 REM --- Keep window open so any crash/error is visible ---
 echo.

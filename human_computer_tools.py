@@ -45,12 +45,21 @@ def _guard_failsafe():
 async def human_click_element(target_description: str, step: int = 1, total_steps: int = 1) -> str:
     """
     Finds a UI element on the screen by description and clicks it like a human.
-    Use this to navigate GUI apps, click buttons, or select text boxes.
-    
+    Routes through Cynthia's hybrid Computer-Use Router (Agent Desktop semantic UIA
+    first when available, automatically falling back to two-pass visual Set-of-Mark).
+
     Arguments:
     - target_description: What to click (e.g. "Search bar at the top", "Download button in MS Store", "Close (X) icon").
     """
-    logger.info(f"Attempting to human-click: {target_description}")
+    from services.computer_use import computer_use_router
+    return await computer_use_router.click_element(target_description)
+
+
+async def _legacy_click_element(target_description: str) -> str:
+    """
+    Legacy Visual Set-of-Mark pixel-targeting click implementation (kept intact as independent fallback).
+    """
+    logger.info(f"Attempting to human-click (legacy visual): {target_description}")
     
     # Safety Check: Consequential or destructive actions require explicit confirmation
     destructive_keywords = {"delete", "format", "purchase", "pay", "buy", "checkout", "permanently remove", "wipe", "drop database"}
@@ -261,7 +270,12 @@ async def human_type_text(text: str, step: int = 1, total_steps: int = 1) -> str
     Arguments:
     - text: The text to type out.
     """
-    logger.info(f"Human typing text: {text}")
+    from services.computer_use import computer_use_router
+    return await computer_use_router.type_text(text)
+
+
+async def _legacy_type_text(text: str) -> str:
+    logger.info(f"Human typing text (length={len(text or '')})")
     try:
         async with _INPUT_LOCK:
             await asyncio.to_thread(_guard_failsafe)
@@ -281,6 +295,11 @@ async def human_press_shortcut(keys: str, step: int = 1, total_steps: int = 1) -
     Arguments:
     - keys: The keys to press, separated by '+' (e.g., 'enter', 'ctrl+shift+esc').
     """
+    from services.computer_use import computer_use_router
+    return await computer_use_router.press_shortcut(keys)
+
+
+async def _legacy_press_shortcut(keys: str) -> str:
     logger.info(f"Pressing shortcut: {keys}")
     try:
         key_list = [k.strip().lower() for k in keys.split("+") if k.strip()]
@@ -308,6 +327,11 @@ async def human_scroll(direction: str, amount: int = 500, step: int = 1, total_s
     - direction: 'up' or 'down'.
     - amount: Number of pixels/units to scroll (default 500, use 1000 for large scrolls).
     """
+    from services.computer_use import computer_use_router
+    return await computer_use_router.scroll(direction, amount=amount)
+
+
+async def _legacy_scroll(direction: str, amount: int = 500) -> str:
     logger.info(f"Human scrolling {direction} by {amount}")
     try:
         def _perform_scroll():

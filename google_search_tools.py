@@ -12,6 +12,11 @@ logger = logging.getLogger("serp_search")
 # Load env vars
 load_dotenv(".env") 
 load_dotenv(".env.local", override=True)
+try:
+    from gemini_key_manager import gemini_key_manager as _gkm
+    _gkm.normalize_process_env()
+except Exception:
+    pass
 
 @function_tool
 async def serp_search(query: str) -> str:

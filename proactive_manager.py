@@ -92,7 +92,7 @@ class ProactiveManager:
 
                 # 1. Study Mode Distraction Check
                 if study_guardian.is_active:
-                    is_distracted, app_name = study_guardian.check_for_distractions()
+                    is_distracted, app_name = await asyncio.to_thread(study_guardian.check_for_distractions)
                     if is_distracted:
                         mood_manager.set_mood(CynthiaMood.STRICT, reason=f"Study distraction: {app_name}")
                         idle = await self._wait_for_session_idle(max_wait=4.0)
@@ -158,14 +158,17 @@ class ProactiveManager:
         except Exception as e:
             logger.debug(f"[PROACTIVE] Startup weather lookup omitted: {e}")
 
-        # System status: Battery & RAM
-        system_summary = ""
-        try:
+        # System status: Battery & RAM (offloaded to avoid blocking the event loop)
+        def _read_system_metrics() -> str:
             battery = psutil.sensors_battery()
             battery_str = f"{battery.percent}%" if battery else "Plugged in"
             ram = psutil.virtual_memory()
             ram_str = f"RAM {ram.percent}% used"
-            system_summary = f"Battery {battery_str}, {ram_str}"
+            return f"Battery {battery_str}, {ram_str}"
+
+        system_summary = ""
+        try:
+            system_summary = await asyncio.to_thread(_read_system_metrics)
         except Exception:
             system_summary = "System stable"
 
@@ -173,7 +176,7 @@ class ProactiveManager:
         pending_summary = ""
         try:
             from scheduler_tools import scheduler
-            tasks = await scheduler.store.get_all_tasks()
+            tasks = await scheduler.store.list_all_tasks()
             pending_tasks = [t for t in tasks if t.status == "pending"]
             if pending_tasks:
                 first = pending_tasks[0]

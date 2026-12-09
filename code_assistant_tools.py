@@ -3,6 +3,7 @@ AI Code Assistant Tools for Cynthia Voice Assistant.
 Provides code explanation, error analysis, safe targeted fix application with backups,
 unit test generation, clipboard reading, and coding problem solver.
 """
+import asyncio
 import os
 import re
 import time
@@ -51,8 +52,11 @@ async def explain_code(code_snippet: str = "", file_path: str = "", focus_area: 
         if not is_safe:
             return f"❌ Error: {resolved_path}"
         try:
-            with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
-                code_text = f.read()
+            def _read_code():
+                with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read()
+
+            code_text = await asyncio.to_thread(_read_code)
             source_name = os.path.basename(resolved_path)
         except Exception as e:
             return f"❌ Could not read file '{file_path}': {e}"
@@ -158,26 +162,32 @@ async def apply_code_fix(file_path: str, search_block: str, replacement_block: s
         return "❌ Search block khaali nahi ho sakta."
 
     try:
-        with open(resolved_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        def _apply_io():
+            with open(resolved_path, "r", encoding="utf-8") as f:
+                content = f.read()
 
-        if search_block not in content:
+            if search_block not in content:
+                return None, None
+
+            # 1. Create timestamped backup file
+            ts = int(time.time())
+            bak_path = f"{resolved_path}.{ts}.bak"
+            shutil.copy2(resolved_path, bak_path)
+            logger.info(f"Created backup file: {bak_path}")
+
+            # 2. Apply targeted replacement
+            updated_content = content.replace(search_block, replacement_block, 1)
+
+            with open(resolved_path, "w", encoding="utf-8") as f:
+                f.write(updated_content)
+            return bak_path, True
+
+        bak_path, applied = await asyncio.to_thread(_apply_io)
+        if not applied:
             return (
                 f"❌ Error: Target search block file '{os.path.basename(resolved_path)}' mein nahi mila.\n"
                 f"Kripya exact whitespace aur indentation check karein."
             )
-
-        # 1. Create timestamped backup file
-        ts = int(time.time())
-        bak_path = f"{resolved_path}.{ts}.bak"
-        shutil.copy2(resolved_path, bak_path)
-        logger.info(f"Created backup file: {bak_path}")
-
-        # 2. Apply targeted replacement
-        updated_content = content.replace(search_block, replacement_block, 1)
-
-        with open(resolved_path, "w", encoding="utf-8") as f:
-            f.write(updated_content)
 
         return (
             f"✅ Boss, targeted fix safely apply kar diya gaya hai in '{os.path.basename(resolved_path)}'.\n"
@@ -204,8 +214,11 @@ async def generate_unit_tests(file_path: str = "", code_snippet: str = "", frame
     if file_path:
         is_safe, resolved_path = _validate_safe_path(file_path)
         if is_safe:
-            with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
-                code_text = f.read()
+            def _read_target():
+                with open(resolved_path, "r", encoding="utf-8", errors="replace") as f:
+                    return f.read()
+
+            code_text = await asyncio.to_thread(_read_target)
 
     if not code_text:
         return "❌ Unit tests generate karne ke liye code snippet ya file_path provide karein."

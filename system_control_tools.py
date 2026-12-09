@@ -30,9 +30,12 @@ try:
 except ImportError:
     pyautogui = None
 
-# Setup encoding and logger
-sys.stdout.reconfigure(encoding='utf-8')
-logging.basicConfig(level=logging.INFO)
+# Setup encoding and logger (do NOT call logging.basicConfig at import time to avoid duplicate root handlers)
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
 logger = logging.getLogger(__name__)
 
 # Cache for file index
@@ -343,8 +346,11 @@ async def create_system_file(file_name: str, content: str = "", location: str = 
         base_path = resolve_location(location)
         full_path = os.path.join(base_path, file_name)
         
-        with open(full_path, "w", encoding="utf-8") as f:
-            f.write(content)
+        def _write_file():
+            with open(full_path, "w", encoding="utf-8") as f:
+                f.write(content)
+
+        await asyncio.to_thread(_write_file)
 
         _add_to_index_cache(file_name, full_path, "file")
         return f"✅ File '{file_name}' successfully created at: {base_path}"
@@ -1263,8 +1269,11 @@ async def run_code_file(file_path: str) -> str:
     is_gui = False
     if ext == ".py":
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                head = f.read(4000)
+            def _read_head():
+                with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                    return f.read(4000)
+
+            head = await asyncio.to_thread(_read_head)
             is_gui = any(marker in head for marker in _GUI_MARKERS)
         except Exception:
             pass

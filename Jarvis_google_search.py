@@ -1,3 +1,4 @@
+import asyncio
 import os
 import requests
 import logging
@@ -9,8 +10,6 @@ from livekit import agents
 # Load environment variables
 load_dotenv()
 
-# Configure logging
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +44,7 @@ async def google_search(query: str) -> str:
 
     try:
         logger.info("Google Custom Search API को request भेजी जा रही है...")
-        response = requests.get(url, params=params, timeout=10)
+        response = await asyncio.to_thread(requests.get, url, params=params, timeout=10)
     except requests.exceptions.RequestException as e:
         logger.error(f"Request failed: {e}")
         return f"Google Search API request failed: {e}"

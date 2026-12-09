@@ -79,7 +79,7 @@ async def _gemini_translate(text: str, target_language: str):
     """Translates via Gemini when the primary translator is unavailable."""
     try:
         import asyncio
-        import google.generativeai as genai
+        from google import genai
         from gemini_key_manager import gemini_key_manager
 
         prompt = (
@@ -89,8 +89,12 @@ async def _gemini_translate(text: str, target_language: str):
 
         def _call():
             def _api(active_key, model_name):
-                genai.configure(api_key=active_key)
-                return genai.GenerativeModel(model_name).generate_content(prompt).text
+                client = genai.Client(api_key=active_key)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                return response.text
             return gemini_key_manager.execute_with_retry(_api)
 
         loop = asyncio.get_running_loop()
@@ -118,8 +122,11 @@ async def translate_document(file_path: str, target_language: str) -> str:
         return "❌ File not found."
     
     try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            content = f.read()
+        def _read_src():
+            with open(file_path, 'r', encoding='utf-8') as f:
+                return f.read()
+
+        content = await asyncio.to_thread(_read_src)
             
         # Chunking might be needed for large files (5000 chars limit usually for free APIs)
         # Deep translator handles chunking internally? No, need to be careful.
@@ -140,8 +147,11 @@ async def translate_document(file_path: str, target_language: str) -> str:
         new_filename = f"{name}_{target_language}{ext}"
         new_path = os.path.join(dir_name, new_filename)
         
-        with open(new_path, 'w', encoding='utf-8') as f:
-            f.write(translated_content)
+        def _write_dst():
+            with open(new_path, 'w', encoding='utf-8') as f:
+                f.write(translated_content)
+
+        await asyncio.to_thread(_write_dst)
             
         return f"✅ Document translated and saved to: {new_path}"
         

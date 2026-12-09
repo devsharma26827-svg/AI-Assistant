@@ -4,8 +4,13 @@ Coordinates WebRTC voice streams, real-time input configuration (VAD),
 Gemini model execution, tool invocation, and memory synchronization.
 """
 import os
+import sys
+import copy
+import queue
+import atexit
 import asyncio
 import logging
+from logging.handlers import QueueHandler, QueueListener
 import subprocess
 from typing import Any
 from dotenv import load_dotenv
@@ -24,6 +29,7 @@ from gemini_key_manager import gemini_key_manager
 import google.genai.types as genai_types
 
 load_dotenv(".env.local", override=True)
+gemini_key_manager.reload_keys()
 
 # Pre-warm the SSL default context with a cached wrapper synchronously.
 # This eliminates the 683ms "event loop blocked" stall at ssl.py create_default_context
@@ -90,22 +96,214 @@ def _realtime_voice_options() -> dict[str, str]:
 GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
+from livekit.plugins.google import utils as _google_utils
 from livekit.agents.voice.agent_session import CloseReason, CloseEvent, UserInputTranscribedEvent, AgentStateChangedEvent
 from livekit.agents import APIConnectionError, utils, llm
 
-# Pre-warm modules to eliminate startup event loop stall warnings
+# Pre-warm modules and Pydantic schemas synchronously BEFORE the asyncio loop starts
+# to eliminate "event loop blocked" latency stalls on first connection.
 try:
     import anyio._core._sockets
+    import anyio.abc._eventloop
+    genai_types.LiveConnectConfig()
+    genai_types.FunctionDeclaration(name="warmup", description="warmup")
+    genai_types.RealtimeInputConfig()
+    genai_types.LiveClientContent()
 except Exception:
     pass
 
+
+class _AsyncSafeQueueHandler(QueueHandler):
+    """QueueHandler that preserves log record fields/exc_info without blocking the event loop."""
+
+    def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
+        # Shallow-copy so downstream handler formatting happens on the listener thread,
+        # never touching Rich/Windows console locks inside the asyncio loop.
+        return copy.copy(record)
+
+
+_LOG_LISTENER_LOCK = _threading.Lock()
+_ACTIVE_LOG_LISTENER: QueueListener | None = None
+_LOG_ATEXIT_REGISTERED = False
+
+
+def _stop_active_log_listener() -> None:
+    global _ACTIVE_LOG_LISTENER
+    with _LOG_LISTENER_LOCK:
+        if _ACTIVE_LOG_LISTENER is not None:
+            try:
+                _ACTIVE_LOG_LISTENER.stop()
+            except Exception:
+                pass
+            _ACTIVE_LOG_LISTENER = None
+
+
+def _is_plain_basicconfig_handler(handler: logging.Handler) -> bool:
+    return (
+        type(handler) is logging.StreamHandler
+        and getattr(handler, "stream", None) is getattr(sys, "stderr", None)
+        and handler.formatter is not None
+        and "%(levelname)s:%(name)s:%(message)s" in str(getattr(handler.formatter, "_fmt", ""))
+    )
+
+
+def _is_test_capture_handler(handler: logging.Handler) -> bool:
+    cls = type(handler)
+    return cls.__module__.startswith("_pytest.") or "CaptureHandler" in cls.__name__
+
+
+def _deduplicate_root_logging_handlers(async_queue: bool = True) -> None:
+    """
+    Ensures the root logger never emits duplicate lines when LiveKit attaches
+    its own StreamHandler/RichHandler on top of an existing root handler, and
+    offloads console/Rich formatting onto a background QueueListener so terminal
+    rendering never blocks the asyncio event loop.
+    """
+    global _ACTIVE_LOG_LISTENER, _LOG_ATEXIT_REGISTERED
+
+    root = logging.getLogger()
+
+    with _LOG_LISTENER_LOCK:
+        # Collect real handlers (unwrapping any existing _AsyncSafeQueueHandler so re-entry is idempotent)
+        passthrough_handlers: list[logging.Handler] = []
+        target_handlers: list[logging.Handler] = []
+
+        for h in list(root.handlers):
+            if isinstance(h, _AsyncSafeQueueHandler):
+                if _ACTIVE_LOG_LISTENER is not None:
+                    for inner in _ACTIVE_LOG_LISTENER.handlers:
+                        if inner not in target_handlers:
+                            target_handlers.append(inner)
+            elif _is_test_capture_handler(h):
+                passthrough_handlers.append(h)
+            else:
+                if h not in target_handlers:
+                    target_handlers.append(h)
+
+        if len(target_handlers) > 1:
+            non_plain = [h for h in target_handlers if not _is_plain_basicconfig_handler(h)]
+            target_handlers = non_plain if non_plain else target_handlers[-1:]
+
+        if async_queue and target_handlers:
+            if _ACTIVE_LOG_LISTENER is not None:
+                try:
+                    _ACTIVE_LOG_LISTENER.stop()
+                except Exception:
+                    pass
+                _ACTIVE_LOG_LISTENER = None
+
+            log_queue: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+            q_handler = _AsyncSafeQueueHandler(log_queue)
+            listener = QueueListener(log_queue, *target_handlers, respect_handler_level=True)
+            listener.start()
+            _ACTIVE_LOG_LISTENER = listener
+
+            if not _LOG_ATEXIT_REGISTERED:
+                atexit.register(_stop_active_log_listener)
+                _LOG_ATEXIT_REGISTERED = True
+
+            root.handlers[:] = [*passthrough_handlers, q_handler]
+        else:
+            root.handlers[:] = [*passthrough_handlers, *target_handlers]
+
+    # Quiet down noisy HTTP libraries unless debug diagnostics are active
+    if root.level > logging.DEBUG or root.level == logging.NOTSET:
+        for noisy in ("httpx", "httpcore", "urllib3", "urllib3.connectionpool"):
+            lg = logging.getLogger(noisy)
+            if lg.level == logging.NOTSET:
+                lg.setLevel(logging.WARNING)
+
+
+_PREBUILT_TOOLS_CONFIG_CACHE: dict[tuple[Any, ...], Any] = {}
+_PREBUILT_TOOLS_CACHE_LOCK = _threading.Lock()
+
+
+def _tools_cache_key(tool_ctx: llm.ToolContext, behavior: Any) -> tuple[Any, ...]:
+    fn_keys = tuple(sorted((name, id(fn)) for name, fn in tool_ctx.function_tools.items()))
+    prov_keys = tuple((type(t).__qualname__, id(t)) for t in tool_ctx.provider_tools)
+    return (fn_keys, prov_keys, behavior)
+
+
+def _prewarm_tools_config_sync(tools: list[Any], behavior: Any = agents.NOT_GIVEN) -> None:
+    try:
+        tool_ctx = llm.ToolContext(tools)
+        key = _tools_cache_key(tool_ctx, behavior)
+        with _PREBUILT_TOOLS_CACHE_LOCK:
+            if key in _PREBUILT_TOOLS_CONFIG_CACHE:
+                return
+        tools_config, _ = _google_utils.create_tools_config(
+            tool_ctx,
+            tool_behavior=behavior,
+            use_parameters_json_schema=False,
+        )
+        with _PREBUILT_TOOLS_CACHE_LOCK:
+            _PREBUILT_TOOLS_CONFIG_CACHE[key] = tools_config
+    except Exception:
+        pass
+
+
 class ResilientRealtimeSession(RealtimeSession):
     """
-    Subclassed RealtimeSession providing self-healing session resumption:
+    Subclassed RealtimeSession providing self-healing session resumption and
+    offloaded tool-schema compilation:
     1. Resets stale _session_resumption_handle on retry to prevent 1011 -> 1008 rejection loops.
-    2. Signals connected status to model via _report_connection_acquired.
-    3. Prevents premature timeout during high-latency mobile hotspot handshakes.
+    2. Pre-builds and caches Gemini tool declarations off the event loop so connecting/reconnecting
+       does not block the asyncio loop for 150-400ms.
+    3. Signals connected status to model via _report_connection_acquired.
     """
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cached_tools_config: Any = None
+        self._cached_tools_ref: Any = None
+        self._cached_tools_behavior: Any = None
+
+    async def _prebuild_tools_config(self, tool_ctx: llm.ToolContext | None = None) -> None:
+        target_ctx = tool_ctx or self._tools
+        if target_ctx is None:
+            return
+        behavior = self._opts.tool_behavior
+        if (
+            self._cached_tools_config is not None
+            and self._cached_tools_ref is target_ctx
+            and self._cached_tools_behavior == behavior
+        ):
+            return
+
+        cache_key = _tools_cache_key(target_ctx, behavior)
+        with _PREBUILT_TOOLS_CACHE_LOCK:
+            prebuilt = _PREBUILT_TOOLS_CONFIG_CACHE.get(cache_key)
+        if prebuilt is not None:
+            self._cached_tools_config = prebuilt
+            self._cached_tools_ref = target_ctx
+            self._cached_tools_behavior = behavior
+            return
+
+        tools_config, _ = await asyncio.to_thread(
+            _google_utils.create_tools_config,
+            target_ctx,
+            tool_behavior=behavior,
+            use_parameters_json_schema=False,
+        )
+        with _PREBUILT_TOOLS_CACHE_LOCK:
+            _PREBUILT_TOOLS_CONFIG_CACHE[cache_key] = tools_config
+        # Only update the single-slot fast ref if this context is still active or explicitly passed from update_tools
+        if tool_ctx is not None or target_ctx is self._tools:
+            self._cached_tools_config = tools_config
+            self._cached_tools_ref = target_ctx
+            self._cached_tools_behavior = behavior
+
+    async def update_tools(self, tools: list[llm.Tool]) -> None:
+        tool_ctx = llm.ToolContext(tools)
+        if self._tools == tool_ctx:
+            return
+        await self._prebuild_tools_config(tool_ctx)
+        self._tools = tool_ctx
+        self._mark_restart_needed()
+
+    async def _main_task(self) -> None:
+        await self._prebuild_tools_config()
+        await super()._main_task()
+
     def _build_connect_config(self) -> genai_types.LiveConnectConfig:
         if self._num_retries > 0:
             logging.info(
@@ -114,6 +312,34 @@ class ResilientRealtimeSession(RealtimeSession):
             )
             self._session_resumption_handle = None
             self._resumption_chat_ctx = None
+
+        cached_tools = None
+        behavior = self._opts.tool_behavior
+        if (
+            self._cached_tools_config is not None
+            and self._cached_tools_ref is self._tools
+            and self._cached_tools_behavior == behavior
+        ):
+            cached_tools = self._cached_tools_config
+        elif self._tools is not None:
+            cache_key = _tools_cache_key(self._tools, behavior)
+            with _PREBUILT_TOOLS_CACHE_LOCK:
+                cached_tools = _PREBUILT_TOOLS_CONFIG_CACHE.get(cache_key)
+            if cached_tools is not None:
+                self._cached_tools_config = cached_tools
+                self._cached_tools_ref = self._tools
+                self._cached_tools_behavior = behavior
+
+        if cached_tools is not None:
+            orig_tools = self._tools
+            try:
+                self._tools = llm.ToolContext.empty()
+                conf = super()._build_connect_config()
+            finally:
+                self._tools = orig_tools
+            conf.tools = cached_tools
+            return conf
+
         return super()._build_connect_config()
 
     def _mark_restart_needed(self, on_error: bool = False) -> None:
@@ -153,10 +379,12 @@ class ResilientRealtimeModel(RealtimeModel):
 
 
 class Assistant(Agent):
-    def __init__(self) -> None:
-        super().__init__(instructions=build_agent_instructions())
+    def __init__(self, instructions: str | None = None) -> None:
+        super().__init__(
+            instructions=instructions if instructions is not None else build_agent_instructions()
+        )
 
-server = AgentServer()
+server = AgentServer(log_level=os.getenv("LIVEKIT_LOG_LEVEL", "INFO"))
 
 from jarvis_get_whether import get_weather
 from google_search_tools import serp_search, get_current_datetime
@@ -166,6 +394,23 @@ from system_control_tools import (
     create_system_folder, create_system_file, run_shell_command, run_code_file
 )
 from whatsapp_tools import whatsapp_message, whatsapp_open_chat, whatsapp_draft_message, whatsapp_search_chat, whatsapp_call
+from whatsapp_autonomous_tools import (
+    whatsapp_get_status,
+    whatsapp_get_notifications,
+    whatsapp_get_message_details,
+    whatsapp_auto_reply_enable,
+    whatsapp_auto_reply_disable,
+    whatsapp_emergency_stop,
+    whatsapp_pause,
+    whatsapp_resume,
+    whatsapp_send_message,
+    whatsapp_get_conversations,
+    whatsapp_get_conversation_details,
+    whatsapp_get_pending_approvals,
+    whatsapp_get_activity_report,
+    whatsapp_set_notification_policy,
+)
+from services.whatsapp_receptionist import whatsapp_agent
 from tool_serializer import reset_tool_barrier
 from content_writer_tools import write_text, write_code
 
@@ -177,9 +422,27 @@ from project_tools import create_project, add_task_to_project, get_project_statu
 from environment_tools import set_system_volume, set_screen_brightness, activate_mode, get_environment_state, get_system_volume, adjust_system_volume, mute_system_volume, get_screen_brightness, adjust_screen_brightness
 from learning_tools import manage_self_learning
 from vision_tools import analyze_screen, detect_ui_element, detect_error_popups, summarize_screen_state, read_screen_text, look_at_boss
+from camera_vision_tool import (
+    autonomous_camera_vision,
+    check_camera_availability,
+    capture_camera_frame,
+    analyze_current_view,
+    start_visual_observation,
+    stop_visual_observation,
+    set_camera_permission,
+    stop_camera_on_shutdown,
+)
 from reply_intelligence_tools import smart_auto_reply, auto_reply_decision
 from workflow_tools import create_workflow, list_workflows, trigger_workflow
 from human_computer_tools import human_click_element, human_type_text, human_press_shortcut, human_scroll
+from desktop_automation_tools import (
+    desktop_observe,
+    desktop_interact,
+    desktop_manage_window,
+    desktop_run_task_plan,
+    desktop_engine_status,
+)
+from services.computer_use import computer_use_router
 from youtube_tools import (
     youtube_play_video,
     youtube_search_videos,
@@ -246,6 +509,12 @@ CORE_TOOLS = [
     spotify_search, spotify_play, spotify_playback_control, spotify_get_status,
     get_wifi_status, list_wifi_networks, list_saved_wifi_profiles, connect_wifi_profile, disconnect_wifi,
     get_current_time, schedule_reminder, schedule_action, list_scheduled_tasks, cancel_scheduled_task, resolve_missed_task, look_at_boss, study_mode_control,
+    autonomous_camera_vision, check_camera_availability, start_visual_observation, stop_visual_observation, set_camera_permission,
+    desktop_observe, desktop_interact, desktop_manage_window, desktop_run_task_plan, desktop_engine_status,
+    whatsapp_get_status, whatsapp_get_notifications, whatsapp_get_message_details,
+    whatsapp_auto_reply_enable, whatsapp_auto_reply_disable, whatsapp_emergency_stop, whatsapp_pause, whatsapp_resume,
+    whatsapp_send_message, whatsapp_get_conversations, whatsapp_get_conversation_details,
+    whatsapp_get_pending_approvals, whatsapp_get_activity_report, whatsapp_set_notification_policy,
 ]
 
 EXTENDED_TOOLS = [
@@ -258,11 +527,19 @@ EXTENDED_TOOLS = [
     analyze_screen, detect_ui_element, detect_error_popups, summarize_screen_state,
     create_workflow, list_workflows, trigger_workflow,
     human_click_element, human_type_text, human_press_shortcut, human_scroll,
-    generate_unit_tests, read_screen_text,
+    generate_unit_tests, read_screen_text, capture_camera_frame, analyze_current_view,
     get_defender_status, run_defender_quick_scan, scan_file_with_defender, get_defender_threats,
 ]
 
 ACTIVE_TOOLS = CORE_TOOLS + EXTENDED_TOOLS if TOOL_MODE == "full" else CORE_TOOLS
+
+# Normalize process API key env after all tool modules have called load_dotenv
+gemini_key_manager.normalize_process_env()
+
+# Pre-compile Gemini tool declarations synchronously before LiveKit's event loop starts
+# so session startup never incurs thread-spawn / Pydantic schema stalls inside asyncio.
+_prewarm_tools_config_sync([])
+_prewarm_tools_config_sync(ACTIVE_TOOLS)
 
 # Optional legacy startup sound. Disabled by default so the female assistant
 # does not start with an old male Jarvis audio clip.
@@ -375,15 +652,16 @@ async def _guarded_startup_greeting(
 
 @server.rtc_session()
 async def my_agent(ctx: agents.JobContext):
+    _deduplicate_root_logging_handlers()
     reset_tool_barrier()
     
     # Suppress annoying WinError 64 tracebacks from livekit background tasks
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(custom_asyncio_exception_handler)
     
-    # Load Memory & Format Prompt
-    memory_context = memory.get_formatted_context()
-    formatted_instructions = build_agent_instructions(memory_context)
+    # Load Memory & Format Prompt cleanly off the event loop
+    memory_context = await asyncio.to_thread(memory.get_formatted_context)
+    formatted_instructions = await asyncio.to_thread(build_agent_instructions, memory_context)
 
     # Accelerate Voice Activity Detection (VAD)
     # Reduces the time JARVIS waits after you stop speaking from 800ms+ down to 400ms
@@ -410,11 +688,22 @@ async def my_agent(ctx: agents.JobContext):
         scheduler.stop()
         proactive_manager.stop_monitoring()
         proactive_manager.detach_session()
+        whatsapp_agent.detach_session()
         mood_manager.detach_session()
+        await stop_camera_on_shutdown()
+        await computer_use_router.shutdown()
+        try:
+            await whatsapp_agent.stop_listener()
+        except Exception as exc:
+            logging.debug(f"WhatsApp listener stop skipped: {exc}")
 
     ctx.add_shutdown_callback(_on_shutdown)
     scheduler.start()
     proactive_manager.start_monitoring()
+    try:
+        await whatsapp_agent.start_listener()
+    except Exception as exc:
+        logging.warning(f"WhatsApp background listener unavailable on startup (continuing safely): {exc}")
 
     while not shutdown_event.is_set():
         attempt += 1
@@ -445,7 +734,7 @@ async def my_agent(ctx: agents.JobContext):
 
             await session.start(
                 room=ctx.room,
-                agent=Assistant(),
+                agent=Assistant(instructions=formatted_instructions),
                 room_options=room_io.RoomOptions(
                     audio_input=room_io.AudioInputOptions(
                         noise_cancellation=lambda params: noise_cancellation.BVCTelephony()
@@ -458,6 +747,7 @@ async def my_agent(ctx: agents.JobContext):
             # Update scheduler & proactive manager with live session
             scheduler.set_active_session(session)
             proactive_manager.attach_session(session)
+            whatsapp_agent.attach_session(session)
             mood_manager.attach_session(session)
 
             @session.on("user_input_transcribed")
@@ -552,4 +842,5 @@ async def my_agent(ctx: agents.JobContext):
 
 
 if __name__ == "__main__":
+    _deduplicate_root_logging_handlers()
     agents.cli.run_app(server)

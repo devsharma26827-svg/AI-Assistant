@@ -305,14 +305,102 @@ def _guard_failsafe():
         pass
 
 
+_BROWSER_PROCS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
+_LAST_OPENED_CHAT_STATE: dict[str, Any] = {"contact": "", "hwnd": 0, "opened_at": 0.0}
+
+
+def _foreground_is_whatsapp_desktop() -> tuple[bool, int, str]:
+    """
+    Verifies that the OS foreground window belongs to native WhatsApp Desktop
+    (never a browser window). Returns (is_whatsapp, hwnd, title).
+    """
+    try:
+        hwnd = win32gui.GetForegroundWindow()
+        if not hwnd:
+            return False, 0, ""
+        title = win32gui.GetWindowText(hwnd).strip()
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        pname = ""
+        try:
+            import psutil
+            pname = psutil.Process(pid).name().lower()
+        except Exception:
+            pname = ""
+        if pname in _BROWSER_PROCS:
+            return False, hwnd, title
+        if "whatsapp" in title.lower() or "whatsapp" in pname:
+            return True, hwnd, title
+        return False, hwnd, title
+    except Exception:
+        return False, 0, ""
+
+
+def _uia_inspect_whatsapp_chat(contact: str) -> tuple[bool | None, str]:
+    """
+    Optional non-blocking UIA inspection of WhatsApp Desktop when top-level window title
+    is just 'WhatsApp' (standard on Windows 11 UWP).
+    Returns:
+      (True, evidence) if UIA explicitly sees the target chat/composer,
+      (False, reason) if UIA explicitly detects 'No results' or a conflicting chat,
+      (None, reason) if UIA is unavailable or inconclusive.
+    """
+    try:
+        import json as _json
+        from services.computer_use import resolve_agent_desktop_binary, _flatten_snapshot_elements
+
+        binary = resolve_agent_desktop_binary()
+        if not binary:
+            return None, "uia_unavailable"
+
+        proc = subprocess.run(
+            [binary, "snapshot", "--compact", "--app", "WhatsApp"],
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            shell=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None, "uia_empty"
+
+        payload = _json.loads(proc.stdout)
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+        tree = data.get("tree") if isinstance(data, dict) and data.get("tree") is not None else (data.get("elements") if isinstance(data, dict) else [])
+        elements = _flatten_snapshot_elements(tree or [])
+        if not elements:
+            return None, "uia_no_elements"
+
+        contact_l = contact.strip().lower()
+        contact_tokens = [tok for tok in re.split(r"\s+", contact_l) if len(tok) >= 3]
+        texts: list[str] = []
+        for el in elements:
+            name = str(el.get("name") or el.get("title") or el.get("label") or "").strip()
+            val = str(el.get("value") or "").strip()
+            if name:
+                texts.append(name)
+            if val:
+                texts.append(val)
+
+        joined_l = " | ".join(texts).lower()
+        if "no chats, contacts" in joined_l or "no results found" in joined_l:
+            return False, "uia_search_no_results"
+
+        # Confirm either full contact or primary name token appears in UIA elements
+        matched = contact_l in joined_l or (bool(contact_tokens) and all(tok in joined_l for tok in contact_tokens))
+        if matched:
+            return True, "uia_chat_matched"
+        return None, "uia_inconclusive"
+    except Exception as exc:
+        logger.debug(f"UIA WhatsApp inspection skipped cleanly: {exc}")
+        return None, "uia_skipped"
+
+
 def _search_and_open_chat(contact: str) -> bool:
     """
     Searches for a contact inside WhatsApp Desktop and opens the chat.
     Aborts immediately if WhatsApp is not frontmost.
     """
-    hwnd = win32gui.GetForegroundWindow()
-    title = win32gui.GetWindowText(hwnd).lower()
-    if hwnd and "whatsapp" not in title:
+    is_wa, hwnd, title = _foreground_is_whatsapp_desktop()
+    if hwnd and not is_wa:
         logger.warning(f"Aborting search: foreground window is not WhatsApp (title: '{title}').")
         return False
 
@@ -330,8 +418,15 @@ def _search_and_open_chat(contact: str) -> bool:
         pyautogui.hotkey('ctrl', 'v')
         time.sleep(WAIT_SEARCH)
 
+        # WinUI3/Electron WhatsApp Desktop: Down selects top search hit reliably, Enter opens chat
+        pyautogui.press('down')
+        time.sleep(WAIT_TINY)
         pyautogui.press('enter')
         time.sleep(WAIT_SHORT)
+
+        _LAST_OPENED_CHAT_STATE["contact"] = contact.strip().lower()
+        _LAST_OPENED_CHAT_STATE["hwnd"] = hwnd
+        _LAST_OPENED_CHAT_STATE["opened_at"] = time.monotonic()
         return True
     except Exception as e:
         logger.error(f"_search_and_open_chat failed: {e}")
@@ -340,13 +435,43 @@ def _search_and_open_chat(contact: str) -> bool:
 
 def _verify_whatsapp_chat(contact: str) -> bool:
     """
-    Attempts to verify that the active chat corresponds to contact.
-    If OCR/UI automation cannot confirm definitively, returns False.
+    Verifies that the foreground window is native WhatsApp Desktop AND matches the target chat:
+    - If top-level window title contains contact (e.g. 'Rahul - WhatsApp'), returns True.
+    - If top-level window title names a DIFFERENT contact (e.g. 'Priya - WhatsApp'), returns False.
+    - If top-level window title is literally 'WhatsApp' (standard Windows 11 UWP behavior),
+      inspects UIA if available (rejecting 'No results'/mismatch) and falls back to verified
+      foreground WhatsApp HWND + recent search-open state for this contact.
     """
     try:
-        hwnd = win32gui.GetForegroundWindow()
-        title = win32gui.GetWindowText(hwnd).strip()
-        if contact.lower() in title.lower():
+        is_wa, hwnd, title = _foreground_is_whatsapp_desktop()
+        if not is_wa:
+            return False
+
+        target_l = (contact or "").strip().lower()
+        if not target_l:
+            return False
+
+        title_l = title.lower()
+        if target_l in title_l:
+            return True
+
+        # Explicit wrong-contact window title check (e.g., "Other Person - WhatsApp")
+        if title_l and title_l != "whatsapp":
+            return False
+
+        # Windows 11 WhatsApp UWP always uses top-level title "WhatsApp"
+        uia_ok, uia_reason = _uia_inspect_whatsapp_chat(contact)
+        if uia_ok is False:
+            logger.warning(f"WhatsApp chat verification failed via UIA ({uia_reason}) for '{contact}'.")
+            return False
+        if uia_ok is True:
+            return True
+
+        # UIA unavailable/inconclusive: accept ONLY if we just opened this contact in this exact WhatsApp HWND
+        last_contact = str(_LAST_OPENED_CHAT_STATE.get("contact") or "")
+        last_hwnd = int(_LAST_OPENED_CHAT_STATE.get("hwnd") or 0)
+        opened_age = time.monotonic() - float(_LAST_OPENED_CHAT_STATE.get("opened_at") or 0.0)
+        if last_contact == target_l and (last_hwnd == 0 or last_hwnd == hwnd) and opened_age <= 20.0:
             return True
     except Exception:
         pass

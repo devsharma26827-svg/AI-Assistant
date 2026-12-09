@@ -714,6 +714,10 @@ class TaskScheduler:
         success = str(tool_res).strip().startswith("done:")
         task.status = "done" if success else "failed"
         await self.store.update_task(task)
+        if success:
+            logger.info(f"[SCHED] done id={task.id} result={task.result}")
+        else:
+            logger.warning(f"[SCHED] failed id={task.id} reason={task.result}")
 
         # 4. Inject outcome into session context
         clock_str = get_now().strftime("%I:%M %p")
@@ -738,11 +742,6 @@ class TaskScheduler:
                 await asyncio.wait_for(handle, timeout=6.0)
             except Exception as e:
                 logger.debug(f"[SCHED] Confirmation speech omitted ({e})")
-
-        if success:
-            logger.info(f"[SCHED] done id={task.id} result={task.result}")
-        else:
-            logger.warning(f"[SCHED] failed id={task.id} reason={task.result}")
 
     async def _fire_task_safe(self, task: ScheduledTask) -> None:
         """Safely fires a task in background with try/except/finally guarantees."""

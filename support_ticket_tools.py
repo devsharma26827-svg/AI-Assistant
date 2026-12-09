@@ -3,6 +3,7 @@ Community Support and Ticket Management Tools for Cynthia AI Assistant.
 Provides local SQLite ticket tracking (create, list, view, update status),
 with optional SMTP notification dispatch when configured.
 """
+import asyncio
 import os
 import sqlite3
 import time
@@ -67,13 +68,16 @@ async def create_support_ticket(
     ticket_id = f"TICK-{uuid.uuid4().hex[:6].upper()}"
 
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                INSERT INTO tickets (ticket_id, subject, description, status, priority, contact_email)
-                VALUES (?, ?, ?, 'open', ?, ?)
-            """, (ticket_id, sub, desc, prio, contact_email.strip()))
-            conn.commit()
+        def _insert_ticket():
+            with sqlite3.connect(DB_PATH) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    INSERT INTO tickets (ticket_id, subject, description, status, priority, contact_email)
+                    VALUES (?, ?, ?, 'open', ?, ?)
+                """, (ticket_id, sub, desc, prio, contact_email.strip()))
+                conn.commit()
+
+        await asyncio.to_thread(_insert_ticket)
 
         # Check if SMTP notification is available
         smtp_configured = bool(os.getenv("SMTP_HOST") and os.getenv("SMTP_USER"))
@@ -105,19 +109,22 @@ async def list_support_tickets(status_filter: str = "all", limit: int = 5) -> st
     - limit: Maximum number of tickets to display (default 5).
     """
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            if status_filter.lower() != "all":
-                cursor.execute("""
-                    SELECT ticket_id, subject, status, priority, created_at 
-                    FROM tickets WHERE status = ? ORDER BY created_at DESC LIMIT ?
-                """, (status_filter.lower(), limit))
-            else:
-                cursor.execute("""
-                    SELECT ticket_id, subject, status, priority, created_at 
-                    FROM tickets ORDER BY created_at DESC LIMIT ?
-                """, (limit,))
-            rows = cursor.fetchall()
+        def _fetch_tickets():
+            with sqlite3.connect(DB_PATH) as conn:
+                cursor = conn.cursor()
+                if status_filter.lower() != "all":
+                    cursor.execute("""
+                        SELECT ticket_id, subject, status, priority, created_at 
+                        FROM tickets WHERE status = ? ORDER BY created_at DESC LIMIT ?
+                    """, (status_filter.lower(), limit))
+                else:
+                    cursor.execute("""
+                        SELECT ticket_id, subject, status, priority, created_at 
+                        FROM tickets ORDER BY created_at DESC LIMIT ?
+                    """, (limit,))
+                return cursor.fetchall()
+
+        rows = await asyncio.to_thread(_fetch_tickets)
 
         if not rows:
             return f"ℹ Koi '{status_filter}' tickets nahi mile."
@@ -142,13 +149,16 @@ async def get_support_ticket(ticket_id: str) -> str:
     """
     tid = (ticket_id or "").strip().upper()
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("""
-                SELECT ticket_id, subject, description, status, priority, contact_email, response_notes, created_at, updated_at
-                FROM tickets WHERE ticket_id = ?
-            """, (tid,))
-            row = cursor.fetchone()
+        def _get_ticket():
+            with sqlite3.connect(DB_PATH) as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT ticket_id, subject, description, status, priority, contact_email, response_notes, created_at, updated_at
+                    FROM tickets WHERE ticket_id = ?
+                """, (tid,))
+                return cursor.fetchone()
+
+        row = await asyncio.to_thread(_get_ticket)
 
         if not row:
             return f"❌ Ticket #{tid} nahi mila. Kripya valid ID check karein."
@@ -186,23 +196,27 @@ async def update_ticket_status(ticket_id: str, new_status: str, response_note: s
         return "❌ Invalid status. Must be 'open', 'in_progress', 'resolved', or 'closed'."
 
     try:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            if response_note:
-                cursor.execute("""
-                    UPDATE tickets 
-                    SET status = ?, response_notes = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE ticket_id = ?
-                """, (stat, response_note.strip(), tid))
-            else:
-                cursor.execute("""
-                    UPDATE tickets 
-                    SET status = ?, updated_at = CURRENT_TIMESTAMP
-                    WHERE ticket_id = ?
-                """, (stat, tid))
-            conn.commit()
-            if cursor.rowcount == 0:
-                return f"❌ Ticket #{tid} nahi mila update karne ke liye."
+        def _update_ticket():
+            with sqlite3.connect(DB_PATH) as conn:
+                cursor = conn.cursor()
+                if response_note:
+                    cursor.execute("""
+                        UPDATE tickets 
+                        SET status = ?, response_notes = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE ticket_id = ?
+                    """, (stat, response_note.strip(), tid))
+                else:
+                    cursor.execute("""
+                        UPDATE tickets 
+                        SET status = ?, updated_at = CURRENT_TIMESTAMP
+                        WHERE ticket_id = ?
+                    """, (stat, tid))
+                conn.commit()
+                return cursor.rowcount
+
+        rowcount = await asyncio.to_thread(_update_ticket)
+        if rowcount == 0:
+            return f"❌ Ticket #{tid} nahi mila update karne ke liye."
 
         return f"✅ Ticket #{tid} status successfully update ho gaya: '{stat.upper()}'."
     except Exception as e:

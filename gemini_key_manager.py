@@ -49,6 +49,23 @@ class GeminiKeyManager:
         # key -> unix timestamp until which that key should be skipped because
         # it recently returned a 429/quota error.
         self._key_cooldowns = {}
+        self.normalize_process_env()
+
+    def normalize_process_env(self) -> None:
+        """
+        Ensures only one canonical Gemini env var exists in the running process.
+        When both GOOGLE_API_KEY (often set globally on Windows) and GEMINI_API_KEY
+        are present, google.genai emits 'Both GOOGLE_API_KEY and GEMINI_API_KEY are set'
+        and prioritizes GOOGLE_API_KEY over explicit .env.local keys.
+        All keys are already captured in self.api_keys before normalizing process env.
+        """
+        env_google = os.environ.get("GOOGLE_API_KEY", "").strip()
+        env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+        if env_google and (env_gemini or self.has_valid_key()):
+            if not env_gemini and self.has_valid_key():
+                os.environ["GEMINI_API_KEY"] = self.api_keys[0]
+            os.environ.pop("GOOGLE_API_KEY", None)
+            logger.debug("Normalized process env to canonical GEMINI_API_KEY (suppressed conflicting GOOGLE_API_KEY).")
 
     def reload_keys(self):
         """Reloads keys from environment and clears cooldowns."""
