@@ -236,3 +236,13 @@ async def whatsapp_set_notification_policy(policy: str, step: int = 1, total_ste
     """
     res = whatsapp_agent.set_notification_policy(policy)
     return res["message"]
+
+
+@function_tool
+async def whatsapp_teach_reply_style(incoming_sample: str, preferred_reply: str) -> str:
+    """
+    Teaches Cynthia an approved WhatsApp communication example in Dev's preferred style
+    so her auto-replies stay natural and consistent while still identifying as Dev's AI assistant.
+    """
+    res = whatsapp_agent.responder.style_profile.add_sample(incoming_sample, preferred_reply)
+    return res["message"]

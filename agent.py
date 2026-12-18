@@ -97,8 +97,18 @@ GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
 
 from livekit.plugins.google.realtime.realtime_api import RealtimeModel, RealtimeSession
 from livekit.plugins.google import utils as _google_utils
-from livekit.agents.voice.agent_session import CloseReason, CloseEvent, UserInputTranscribedEvent, AgentStateChangedEvent
+from livekit.agents.voice.agent_session import (
+    CloseReason,
+    CloseEvent,
+    UserInputTranscribedEvent,
+    AgentStateChangedEvent,
+)
+from livekit.agents.voice.events import (
+    ConversationItemAddedEvent,
+    FunctionToolsExecutedEvent,
+)
 from livekit.agents import APIConnectionError, utils, llm
+from services.terminal_transcript import terminal_transcript
 
 # Pre-warm modules and Pydantic schemas synchronously BEFORE the asyncio loop starts
 # to eliminate "event loop blocked" latency stalls on first connection.
@@ -182,7 +192,7 @@ def _deduplicate_root_logging_handlers(async_queue: bool = True) -> None:
 
         if len(target_handlers) > 1:
             non_plain = [h for h in target_handlers if not _is_plain_basicconfig_handler(h)]
-            target_handlers = non_plain if non_plain else target_handlers[-1:]
+            target_handlers = [non_plain[-1]] if non_plain else [target_handlers[-1]]
 
         if async_queue and target_handlers:
             if _ACTIVE_LOG_LISTENER is not None:
@@ -409,7 +419,40 @@ from whatsapp_autonomous_tools import (
     whatsapp_get_pending_approvals,
     whatsapp_get_activity_report,
     whatsapp_set_notification_policy,
+    whatsapp_teach_reply_style,
 )
+from chrome_tools import (
+    chrome_launch,
+    chrome_close,
+    chrome_open_url,
+    chrome_open_new_tab,
+    chrome_close_tab,
+    chrome_switch_tab,
+    chrome_refresh,
+    chrome_navigate,
+    chrome_get_page_content,
+    chrome_click_element,
+    chrome_fill_input,
+    chrome_scroll,
+    chrome_get_browser_state,
+    chrome_search_google,
+)
+from amazon_tools import (
+    amazon_open,
+    amazon_search_products,
+    amazon_apply_filters,
+    amazon_sort_products,
+    amazon_get_search_results,
+    amazon_get_product_details,
+    amazon_compare_products,
+    amazon_get_price,
+    amazon_open_cart,
+    amazon_add_to_cart,
+    amazon_get_cart,
+    amazon_open_login,
+    amazon_get_page_state,
+)
+from google_research_tools import google_open_search, google_search_and_report
 from services.whatsapp_receptionist import whatsapp_agent
 from tool_serializer import reset_tool_barrier
 from content_writer_tools import write_text, write_code
@@ -514,7 +557,15 @@ CORE_TOOLS = [
     whatsapp_get_status, whatsapp_get_notifications, whatsapp_get_message_details,
     whatsapp_auto_reply_enable, whatsapp_auto_reply_disable, whatsapp_emergency_stop, whatsapp_pause, whatsapp_resume,
     whatsapp_send_message, whatsapp_get_conversations, whatsapp_get_conversation_details,
-    whatsapp_get_pending_approvals, whatsapp_get_activity_report, whatsapp_set_notification_policy,
+    whatsapp_get_pending_approvals, whatsapp_get_activity_report, whatsapp_set_notification_policy, whatsapp_teach_reply_style,
+    chrome_launch, chrome_close, chrome_open_url, chrome_open_new_tab, chrome_close_tab,
+    chrome_switch_tab, chrome_refresh, chrome_navigate, chrome_get_page_content,
+    chrome_click_element, chrome_fill_input, chrome_scroll, chrome_get_browser_state, chrome_search_google,
+    amazon_open, amazon_search_products, amazon_apply_filters, amazon_sort_products,
+    amazon_get_search_results, amazon_get_product_details, amazon_compare_products,
+    amazon_get_price, amazon_open_cart, amazon_add_to_cart, amazon_get_cart,
+    amazon_open_login, amazon_get_page_state,
+    google_open_search, google_search_and_report,
 ]
 
 EXTENDED_TOOLS = [
@@ -650,8 +701,115 @@ async def _guarded_startup_greeting(
         logging.warning(f"⚠️ Startup greeting failed: {e}. Continuing session in listening mode.")
 
 
+def _extract_chat_item_text(item: Any) -> str:
+    """Safely extracts readable text from LiveKit ChatMessage items."""
+    if item is None:
+        return ""
+    txt_prop = getattr(item, "text_content", None)
+    if callable(txt_prop):
+        try:
+            txt_prop = txt_prop()
+        except Exception:
+            txt_prop = None
+    if isinstance(txt_prop, str) and txt_prop.strip():
+        return txt_prop.strip()
+
+    content = getattr(item, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, (list, tuple)):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif hasattr(part, "text") and isinstance(part.text, str):
+                parts.append(part.text)
+            elif hasattr(part, "transcript") and isinstance(part.transcript, str):
+                parts.append(part.transcript)
+        return " ".join(p.strip() for p in parts if p and p.strip()).strip()
+    return ""
+
+
+def _attach_session_transcript_listeners(session: Any) -> None:
+    """
+    Attaches terminal voice interaction, mood, and tool execution listeners onto an AgentSession.
+    Restores clean [USER SPEECH], [TRANSCRIPTION], [INTENT], [TOOL EXECUTION],
+    [TOOL RESULT], and [CYNTHIA RESPONSE] display without duplicating logs.
+    """
+
+    @session.on("user_input_transcribed")
+    def _on_user_input(event: UserInputTranscribedEvent):
+        try:
+            if getattr(event, "is_final", False) and getattr(event, "transcript", ""):
+                terminal_transcript.on_user_transcript(
+                    event.transcript,
+                    is_final=True,
+                    item_id=getattr(event, "item_id", None),
+                )
+                proactive_manager.record_user_interaction()
+                now_dt = datetime.now()
+                if now_dt.hour in (1, 2, 3, 4):
+                    mood_manager.set_mood(CynthiaMood.CARING, reason="Late night interaction past 1 AM")
+                else:
+                    new_mood = mood_manager.evaluate_text_for_triggers(event.transcript)
+                    if new_mood:
+                        logging.info(f"[EMOTION] User trigger detected: mood set to {new_mood.value}")
+        except Exception as e:
+            logging.debug(f"Error handling user input transcript: {e}")
+
+    @session.on("conversation_item_added")
+    def _on_conversation_item(event: ConversationItemAddedEvent):
+        try:
+            item = getattr(event, "item", None)
+            role = str(getattr(item, "role", "") or "").lower()
+            text = _extract_chat_item_text(item)
+            if not text:
+                return
+            item_id = getattr(item, "id", None)
+            if role == "user":
+                res = terminal_transcript.on_user_transcript(text, is_final=True, item_id=item_id)
+                if res.get("logged"):
+                    proactive_manager.record_user_interaction()
+                    mood_manager.evaluate_text_for_triggers(text)
+            elif role == "assistant":
+                terminal_transcript.on_assistant_response(text, item_id=item_id)
+        except Exception as e:
+            logging.debug(f"Error handling conversation item added: {e}")
+
+    @session.on("function_tools_executed")
+    def _on_tools_executed(event: FunctionToolsExecutedEvent):
+        try:
+            calls = getattr(event, "function_calls", None) or []
+            outputs = getattr(event, "function_call_outputs", None) or []
+            for idx, fc in enumerate(calls):
+                out_obj = outputs[idx] if idx < len(outputs) else None
+                out_text = getattr(out_obj, "output", None) if out_obj is not None else None
+                is_err = bool(getattr(out_obj, "is_error", False)) if out_obj is not None else False
+                if isinstance(out_text, str) and (out_text.startswith("[FAILED]") or out_text.startswith("❌")):
+                    is_err = True
+                terminal_transcript.on_tool_execution(
+                    getattr(fc, "name", "unknown_tool"),
+                    getattr(fc, "arguments", None),
+                    call_id=getattr(fc, "call_id", None),
+                    result=out_text,
+                    is_error=is_err,
+                )
+        except Exception as e:
+            logging.debug(f"Error handling function tools executed: {e}")
+
+    @session.on("agent_state_changed")
+    def _on_agent_state(event: AgentStateChangedEvent):
+        try:
+            if getattr(event, "old_state", "") == "speaking" and getattr(event, "new_state", "") != "speaking":
+                mood_manager.on_turn_completed()
+        except Exception as e:
+            logging.debug(f"Error handling agent state change: {e}")
+
+
 @server.rtc_session()
 async def my_agent(ctx: agents.JobContext):
+    # Ensure LiveKit CLI startup handlers are deduplicated after cli.setup_logging
+    _deduplicate_root_logging_handlers()
     _deduplicate_root_logging_handlers()
     reset_tool_barrier()
     
@@ -750,28 +908,7 @@ async def my_agent(ctx: agents.JobContext):
             whatsapp_agent.attach_session(session)
             mood_manager.attach_session(session)
 
-            @session.on("user_input_transcribed")
-            def _on_user_input(event: UserInputTranscribedEvent):
-                try:
-                    if getattr(event, "is_final", False) and getattr(event, "transcript", ""):
-                        proactive_manager.record_user_interaction()
-                        now_dt = datetime.now()
-                        if now_dt.hour in (1, 2, 3, 4):
-                            mood_manager.set_mood(CynthiaMood.CARING, reason="Late night interaction past 1 AM")
-                        else:
-                            new_mood = mood_manager.evaluate_text_for_triggers(event.transcript)
-                            if new_mood:
-                                logging.info(f"[EMOTION] User trigger detected: mood set to {new_mood.value}")
-                except Exception as e:
-                    logging.debug(f"Error handling user input transcript: {e}")
-
-            @session.on("agent_state_changed")
-            def _on_agent_state(event: AgentStateChangedEvent):
-                try:
-                    if getattr(event, "old_state", "") == "speaking" and getattr(event, "new_state", "") != "speaking":
-                        mood_manager.on_turn_completed()
-                except Exception as e:
-                    logging.debug(f"Error handling agent state change: {e}")
+            _attach_session_transcript_listeners(session)
 
             if simulate_crash and attempt < 3:
                 logging.warning(f"[SIMULATION] Simulating Realtime crash on attempt {attempt}")
